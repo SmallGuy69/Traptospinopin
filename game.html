@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pin-Trap Havoc</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #1a1a1a;
+            color: #fff;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+        }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+        }
+        #quest-box {
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-left: 5px solid #00ffcc;
+            margin-bottom: 10px;
+        }
+        canvas {
+            background: #000;
+            box-shadow: 0 0 50px rgba(0,0,0,0.5);
+            cursor: crosshair;
+            border-radius: 50%;
+        }
+        #start-screen {
+            position: absolute;
+            text-align: center;
+            background: rgba(0,0,0,0.8);
+            padding: 40px;
+            border-radius: 20px;
+            border: 2px solid #00ffcc;
+        }
+        button {
+            padding: 10px 20px;
+            font-size: 1.2rem;
+            background: #00ffcc;
+            border: none;
+            cursor: pointer;
+            font-weight: bold;
+            transition: 0.3s;
+        }
+        button:hover { background: #00ccaa; transform: scale(1.1); }
+        .stat { font-size: 1.2rem; margin-bottom: 5px; color: #00ffcc; }
+    </style>
+</head>
+<body>
+
+    <div id="ui">
+        <div class="stat">Score: <span id="score">0</span></div>
+        <div class="stat">Level: <span id="level">1</span></div>
+        <div id="quest-box">
+            <strong>CURRENT QUEST:</strong><br>
+            <span id="quest-desc">Loading...</span><br>
+            <small id="quest-progress">0 / 0</small>
+        </div>
+    </div>
+
+    <div id="start-screen">
+        <h1>PIN-TRAP HAVOC</h1>
+        <p>Spin the blade to destroy enemies.<br>Don't let them hit the center pin!</p>
+        <button onclick="startGame()">START GAME</button>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+/** GAME CONFIGURATION **/
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const levelEl = document.getElementById('level');
+const questDescEl = document.getElementById('quest-desc');
+const questProgEl = document.getElementById('quest-progress');
+const startScreen = document.getElementById('start-screen');
+
+let width, height, centerX, centerY;
+let score = 0;
+let level = 1;
+let gameActive = false;
+let enemies = [];
+let particles = [];
+let trapAngle = 0;
+let trapSize = 120;
+let trapCount = 1;
+let enemySpawnRate = 0.02;
+
+// Quest System
+let currentQuest = null;
+const questTypes = [
+    { id: 'kill', text: 'Destroy {n} enemies', goal: 5, step: 5 },
+    { id: 'survive', text: 'Survive for {n} seconds', goal: 15, step: 10 },
+    { id: 'multi', text: 'Get {n} kills in 1 hit', goal: 2, step: 1 }
+];
+
+/** AUDIO SYSTEM (Web Audio API) **/
+let audioCtx;
+function initAudio() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    playBackgroundMusic();
+}
+
+function playBackgroundMusic() {
+    const oscillator = audioCtx.createOscillator();
+    const gainNode = audioCtx.createGain();
+    
+    oscillator.type = 'sawtooth';
+    oscillator.frequency.setValueAtTime(55, audioCtx.currentTime); // Low A
+    
+    gainNode.gain.setValueAtTime(0.02, audioCtx.currentTime);
+    
+    oscillator.connect(gainNode);
+    gainNode.connect(audioCtx.destination);
+    
+    oscillator.start();
+    
+    // Rhythm effect
+    setInterval(() => {
+        const freq = [55, 65, 41, 48][Math.floor(Math.random() * 4)];
+        oscillator.frequency.exponentialRampToValueAtTime(freq, audioCtx.currentTime + 0.1);
+    }, 500);
+}
+
+function playHitSound() {
+    if(!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+    gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.1);
+}
+
+/** GAME LOGIC **/
+function resize() {
+    width = canvas.width = window.innerHeight * 0.8;
+    height = canvas.height = window.innerHeight * 0.8;
+    centerX = width / 2;
+    centerY = height / 2;
+}
+
+window.addEventListener('resize', resize);
+resize();
+
+class Enemy {
+    constructor() {
+        const side = Math.floor(Math.random() * 4);
+        const dist = width / 2 + 50;
+        const angle = Math.random() * Math.PI * 2;
+        this.x = centerX + Math.cos(angle) * dist;
+        this.y = centerY + Math.sin(angle) * dist;
+        this.speed = 1 + (level * 0.2);
+        this.hp = 1;
+        this.size = 10 + Math.random() * 10;
+        this.color = '#ff4444';
+    }
+
+    update() {
+        const dx = centerX - this.x;
+        const dy = centerY - this.y;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        this.x += (dx / dist) * this.speed;
+        this.y += (dy / dist) * this.speed;
+
+        if (dist < 15) gameOver();
+    }
+
+    draw() {
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.rect(this.x - this.size/2, this.y - this.size/2, this.size, this.size);
+        ctx.fill();
+        // Glow
+        ctx.shadowBlur = 10;
+        ctx.shadowColor = this.color;
+    }
+}
+
+class Particle {
+    constructor(x, y, color) {
+        this.x = x; this.y = y;
+        this.vx = (Math.random() - 0.5) * 10;
+        this.vy = (Math.random() - 0.5) * 10;
+        this.life = 1.0;
+        this.color = color;
+    }
+    update() {
+        this.x += this.vx; this.y += this.vy;
+        this.life -= 0.02;
+    }
+    draw() {
+        ctx.globalAlpha = this.life;
+        ctx.fillStyle = this.color;
+        ctx.fillRect(this.x, this.y, 3, 3);
+        ctx.globalAlpha = 1;
+    }
+}
+
+function initQuest() {
+    const type = questTypes[Math.floor(Math.random() * questTypes.length)];
+    const difficultyMultiplier = Math.ceil(level / 2);
+    currentQuest = {
+        id: type.id,
+        goal: type.goal * difficultyMultiplier,
+        progress: 0,
+        text: type.text.replace('{n}', type.goal * difficultyMultiplier),
+        startTime: Date.now()
+    };
+    questDescEl.innerText = currentQuest.text;
+    updateQuestUI();
+}
+
+function updateQuestUI() {
+    if (currentQuest.id === 'survive') {
+        const elapsed = Math.floor((Date.now() - currentQuest.startTime) / 1000);
+        questProgEl.innerText = `${elapsed} / ${currentQuest.goal}s`;
+        if (elapsed >= currentQuest.goal) completeQuest();
+    } else {
+        questProgEl.innerText = `${currentQuest.progress} / ${currentQuest.goal}`;
+        if (currentQuest.progress >= currentQuest.goal) completeQuest();
+    }
+}
+
+function completeQuest() {
+    level++;
+    levelEl.innerText = level;
+    // Rewards
+    if (level % 3 === 0) trapCount++;
+    trapSize += 5;
+    enemySpawnRate += 0.005;
+    
+    initQuest();
+    // Flash effect
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillRect(0,0,width,height);
+}
+
+function checkCollision() {
+    enemies.forEach((en, eIdx) => {
+        for (let i = 0; i < trapCount; i++) {
+            const angleOffset = (Math.PI * 2 / trapCount) * i;
+            const currentTrapAngle = trapAngle + angleOffset;
+            
+            // Check points along the trap blade
+            for (let d = 20; d < trapSize; d += 10) {
+                const tx = centerX + Math.cos(currentTrapAngle) * d;
+                const ty = centerY + Math.sin(currentTrapAngle) * d;
+                
+                const dx = tx - en.x;
+                const dy = ty - en.y;
+                if (Math.sqrt(dx*dx + dy*dy) < en.size) {
+                    // Hit!
+                    for(let p=0; p<8; p++) particles.push(new Particle(en.x, en.y, en.color));
+                    enemies.splice(eIdx, 1);
+                    score += 10;
+                    scoreEl.innerText = score;
+                    playHitSound();
+                    
+                    if (currentQuest.id === 'kill') {
+                        currentQuest.progress++;
+                        updateQuestUI();
+                    }
+                    return;
+                }
+            }
+        }
+    });
+}
+
+function startGame() {
+    if (gameActive) return;
+    initAudio();
+    gameActive = true;
+    startScreen.style.display = 'none';
+    score = 0;
+    level = 1;
+    enemies = [];
+    trapCount = 1;
+    trapSize = 120;
+    enemySpawnRate = 0.02;
+    initQuest();
+    animate();
+}
+
+function gameOver() {
+    gameActive = false;
+    startScreen.style.display = 'block';
+    startScreen.innerHTML = `<h1>GAME OVER</h1><p>Final Score: ${score}<br>Level Reached: ${level}</p><button onclick="location.reload()">RETRY</button>`;
+}
+
+// Input tracking
+canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    trapAngle = Math.atan2(my - centerY, mx - centerX);
+});
+
+canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.touches[0].clientX - rect.left;
+    const my = e.touches[0].clientY - rect.top;
+    trapAngle = Math.atan2(my - centerY, mx - centerX);
+}, {passive: false});
+
+function animate() {
+    if (!gameActive) return;
+
+    // Clear Canvas
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.2)'; // Motion blur
+    ctx.fillRect(0, 0, width, height);
+
+    // Draw Center Pin
+    ctx.fillStyle = '#00ffcc';
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 15;
+    ctx.shadowColor = '#00ffcc';
+
+    // Draw Traps
+    ctx.strokeStyle = '#00ffcc';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < trapCount; i++) {
+        const angleOffset = (Math.PI * 2 / trapCount) * i;
+        ctx.beginPath();
+        ctx.moveTo(centerX, centerY);
+        const tx = centerX + Math.cos(trapAngle + angleOffset) * trapSize;
+        const ty = centerY + Math.sin(trapAngle + angleOffset) * trapSize;
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        
+        // Blade Spike
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(tx, ty, 5, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // Spawn Enemies
+    if (Math.random() < enemySpawnRate) enemies.push(new Enemy());
+
+    // Update & Draw Enemies
+    enemies.forEach(en => {
+        en.update();
+        en.draw();
+    });
+
+    // Update Particles
+    particles.forEach((p, i) => {
+        p.update();
+        p.draw();
+        if (p.life <= 0) particles.splice(i, 1);
+    });
+
+    if (currentQuest.id === 'survive') updateQuestUI();
+    
+    checkCollision();
+    requestAnimationFrame(animate);
+}
+</script>
+</body>
+</html>
